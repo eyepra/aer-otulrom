@@ -102,6 +102,7 @@ import { GhidraClient, type GhidraTargetSnapshot } from "./GhidraClient.js";
 import type { GhidraProviderClientFactory } from "./GhidraProviderClient.js";
 import {
   ghidraMissingProgramGuidance,
+  ghidraProjectOwnerGuidance,
   ghidraStartupTimeoutGuidance,
 } from "./GhidraSessionErrorProjection.js";
 import { GhidraLaunchError, GhidraHeadlessLauncher } from "./GhidraLauncher.js";
@@ -5246,12 +5247,18 @@ const ghidraTimedOut = async (
   phase: "start" | "request",
   message: string,
   environment: Readonly<Record<string, string>> = {},
-  callerLifetime: AnalysisCallerLifetime = "continuing",
+  {
+    callerLifetime = "continuing",
+    diagnostics = {},
+  }: {
+    readonly callerLifetime?: AnalysisCallerLifetime;
+    readonly diagnostics?: Readonly<Record<string, JsonValue>>;
+  } = {},
 ) => {
   const failure = new GhidraSessionError(
     "timeout",
     message,
-    { failure_kind: "timeout" },
+    { failure_kind: "timeout", ...diagnostics },
     { timeoutMs: 250 },
   );
   const ghidra = provider(
@@ -5278,6 +5285,49 @@ const ghidraTimedOut = async (
 };
 
 describe("Ghidra deadline guidance", () => {
+  it.each([
+    {
+      recorded: {
+        configured_jvm_max_heap: "2G",
+        configured_jvm_max_heap_source: "default",
+      },
+      heap: "Ghidra's JVM ran with -Xmx2G (REA's default; GHIDRA_HEADLESS_MAXMEM, then GHIDRA_MAXMEM, override it).",
+    },
+    {
+      recorded: {
+        configured_jvm_max_heap: "8G",
+        configured_jvm_max_heap_source: "GHIDRA_HEADLESS_MAXMEM",
+      },
+      heap: "Ghidra's JVM ran with -Xmx8G (from GHIDRA_HEADLESS_MAXMEM).",
+    },
+    {
+      recorded: {},
+      heap: "REA did not record the JVM heap for this Ghidra launch; GHIDRA_HEADLESS_MAXMEM, then GHIDRA_MAXMEM, select it.",
+    },
+  ])(
+    "reports the launch's recorded heap after a startup timeout ($recorded)",
+    async ({ recorded, heap }) => {
+      const elapsed = "Ghidra startup deadline elapsed";
+      for (const lifetime of ["invocation", "continuing"] as const) {
+        const projected = await ghidraTimedOut(
+          "start",
+          elapsed,
+          {},
+          { callerLifetime: lifetime, diagnostics: recorded },
+        );
+        expect(projected).toMatchObject({
+          code: "provider_timeout",
+          details: { diagnostics: recorded },
+        });
+        // The heap is a control to review, not a diagnosed cause.
+        expect(projected.remediation.action).toContain(
+          `${heap} The timeout does not show whether heap pressure slowed Ghidra; if the host has free memory, a larger GHIDRA_HEADLESS_MAXMEM in the environment that starts REA is a control to review`,
+        );
+        expect(projected.message).not.toContain("heap");
+      }
+    },
+  );
+
   it("names the startup deadline setting and its value when startup times out", async () => {
     const projected = await ghidraTimedOut(
       "start",
@@ -5456,16 +5506,14 @@ describe("Ghidra startup deadline for a finished invocation", () => {
         environment.REA_GHIDRA_PROJECT_PATH = join(root, "large.gpr");
       }
       const elapsed = "Ghidra startup deadline elapsed";
-      const invocation = await ghidraTimedOut(
-        "start",
-        elapsed,
-        environment,
-        "invocation",
-      );
+      const invocation = await ghidraTimedOut("start", elapsed, environment, {
+        callerLifetime: "invocation",
+      });
       const continuing = await ghidraTimedOut("start", elapsed, environment);
       const guidance = ghidraStartupTimeoutGuidance(
         250,
         existingProject ? "existing-project" : "fresh-import",
+        undefined,
       );
       expect(invocation).toMatchObject({
         code: "provider_timeout",
@@ -5530,7 +5578,11 @@ describe("Ghidra startup deadline for a finished invocation", () => {
     }));
     const result = await (await createElfClient(ghidra)).execute("health", {});
     if (result.ok) throw new Error("Expected the composed startup failure");
-    const guidance = ghidraStartupTimeoutGuidance(250, "fresh-import");
+    const guidance = ghidraStartupTimeoutGuidance(
+      250,
+      "fresh-import",
+      undefined,
+    );
     const child = (lifetime: AnalysisCallerLifetime) =>
       projectAnalysisError(result.error, lifetime).details?.diagnostics;
     expect(projectAnalysisError(result.error, "invocation")).toMatchObject({
@@ -5563,7 +5615,7 @@ it("identifies checkpoint recovery for a timed-out startup", async () => {
       "start",
       "Ghidra startup deadline elapsed",
       { REA_GHIDRA_CHECKPOINT_DIR: root },
-      lifetime,
+      { callerLifetime: lifetime },
     );
     expect(projected).toMatchObject({
       code: "provider_timeout",
@@ -5724,6 +5776,7 @@ const startFailure = async (
   stdout: string,
   environment: Readonly<Record<string, string>> = {},
   stderr = "",
+  selectProject = true,
 ) => {
   const root = await createTestTempDirectory("rea-missing-program-");
   await mkdir(join(root, "selected.rep"));
@@ -5765,7 +5818,9 @@ const startFailure = async (
       close: async () => ok(null),
     }),
     {
-      REA_GHIDRA_PROJECT_PATH: join(root, "selected.gpr"),
+      ...(selectProject
+        ? { REA_GHIDRA_PROJECT_PATH: join(root, "selected.gpr") }
+        : {}),
       ...environment,
     },
   );
@@ -5882,6 +5937,60 @@ describe("Ghidra missing project program", () => {
     expect(projected.remediation.action).not.toMatch(
       /TMP and TEMP.*allowed tree/iu,
     );
+  });
+});
+
+describe("Ghidra project owned by another user", () => {
+  const notOwned = (owner: string) =>
+    `ERROR Abort due to error: ghidra.util.NotOwnerException: Project is owned by ${owner} (HeadlessAnalyzer)  `;
+
+  const expectNotOwned = (
+    projected: Awaited<ReturnType<typeof startFailure>>,
+    owner: string,
+  ) => {
+    const guidance = ghidraProjectOwnerGuidance(owner);
+    expect(projected).toMatchObject({
+      code: "configuration_invalid",
+      retryable: false,
+      details: {
+        settings: [
+          {
+            setting: "REA_GHIDRA_PROJECT_PATH",
+            constraint: guidance.constraint,
+          },
+        ],
+      },
+    });
+    expect(projected.remediation.action).toBe(guidance.remediationAction);
+    expect(projected.message).toContain(JSON.stringify(owner));
+  };
+
+  it("reports the recorded owner against REA_GHIDRA_PROJECT_PATH", async () => {
+    const projected = await startFailure(notOwned("windowsuser"));
+    expectNotOwned(projected, "windowsuser");
+    // The refused launch's output stays available as evidence.
+    expect(JSON.stringify(projected.details)).toContain(
+      "NotOwnerException: Project is owned by windowsuser",
+    );
+  });
+
+  it("keeps the owner diagnosis when later output exceeds the excerpt", async () => {
+    expectNotOwned(
+      await startFailure(
+        `${notOwned("windowsuser")}\n${"later output\n".repeat(7000)}`,
+      ),
+      "windowsuser",
+    );
+  });
+
+  it("keeps the generic start failure when no existing project is selected", async () => {
+    const projected = await startFailure(
+      notOwned("windowsuser"),
+      {},
+      "",
+      false,
+    );
+    expect(projected.code).toBe("execution_failure");
   });
 });
 
