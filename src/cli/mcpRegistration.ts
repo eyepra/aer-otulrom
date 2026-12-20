@@ -30,9 +30,8 @@ import {
 import {
   CLI_DOCUMENT_OUTPUT_FORMATS,
   readCliOutputArguments,
-  renderCliDocument,
   renderCliOutputArgumentError,
-  type CliOutputArgumentValidation,
+  validateReportOutput,
 } from "./cliOutput.js";
 import { homeDirectoryFromEnvironment } from "../config/homeDirectory.js";
 import {
@@ -53,7 +52,7 @@ import { PRODUCT_IDENTITY } from "../identity.js";
 import { createCliResultOutput } from "./cliResultOutput.js";
 import {
   isMcpRegistrationCommand,
-  MCP_REGISTRATION_FORMATS,
+  MCP_ADD_GLOBAL_OPTIONS,
 } from "./mcpBuiltinCommands.js";
 import { formatCommandHelp } from "./help.js";
 import { withCommandCancellation } from "./commandCancellation.js";
@@ -145,17 +144,8 @@ const createRegistrationPresentation = (
   const formats =
     discovery === "bypass" || discovery === "version"
       ? CLI_DOCUMENT_OUTPUT_FORMATS
-      : MCP_REGISTRATION_FORMATS;
-  const validation: CliOutputArgumentValidation =
-    output.validation.ok && !formats.some((format) => format === output.format)
-      ? {
-          ok: false,
-          format: output.format === "jsonl" ? "jsonl" : "json",
-          code: "UNSUPPORTED_OUTPUT_COMBINATION",
-          message:
-            "MCP registration returns a complete document. Use --format json, yaml, md, or toon.",
-        }
-      : output.validation;
+      : MCP_ADD_GLOBAL_OPTIONS.formats;
+  const validation = validateReportOutput(output, formats);
   if (!validation.ok) {
     write(renderCliOutputArgumentError(validation));
     fail();
@@ -163,17 +153,15 @@ const createRegistrationPresentation = (
   }
   const destination = cliResultDestination(options.stdout);
   const result = createCliResultOutput(output, destination);
+  if (result === undefined)
+    throw new Error("Admitted CLI output has no output owner");
   const document = async (value: unknown, failure = false) => {
-    const handled = await result?.write(value, {
+    await result.write(value, {
       command: "mcp add",
       duration: "0ms",
       failure,
     });
-    if (!handled)
-      write(
-        renderCliDocument(value, output.format, process.stdout.isTTY === true),
-      );
-    if (result?.error !== undefined) fail();
+    if (result.error !== undefined) fail();
   };
   return {
     write,
@@ -219,7 +207,7 @@ const serveRegistrationDiscovery = async (
         options: mcpRegistrationOptionsSchema,
         alias: { command: "c" },
         hint: "No package acquisition or server execution. --no-global never writes global settings.",
-        globalOptions: { formats: MCP_REGISTRATION_FORMATS },
+        globalOptions: MCP_ADD_GLOBAL_OPTIONS,
       })}\n`,
     );
     return true;
