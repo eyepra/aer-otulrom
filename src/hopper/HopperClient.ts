@@ -15,7 +15,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import writeFileAtomic from "write-file-atomic";
 
-import { AnalysisCleanupRelease } from "../domain/analysisCleanupRelease.js";
 import {
   analysisErrorWithCloseRejection,
   analysisErrorWithCloseRejections,
@@ -75,6 +74,7 @@ import {
 } from "../process/ProviderDeadline.js";
 import { redactExplicitOutput } from "../domain/explicitSensitiveValues.js";
 import { ProviderRunLineage } from "../process/ProviderRunLineage.js";
+import { bridgeReplyFailure } from "../providers/bridgeReplyFailure.js";
 import {
   BridgeStartupCoordinator,
   type StartupCloseHandoff,
@@ -92,6 +92,7 @@ import type { HopperDiagnostic } from "./HopperDiagnostics.js";
 import {
   cleanupHopperSession,
   confirmExternalApplicationExit,
+  HopperCleanupRetry,
   type HopperOwnedResources,
 } from "./HopperCleanup.js";
 import { HOPPER_SHUTDOWN_TIMEOUT_MS } from "./HopperSessionValues.js";
@@ -111,13 +112,12 @@ import {
 } from "../config/bridgeMaxRequestBytes.js";
 import {
   admitBridgeReplyLimit,
-  bridgeReplyOversizeError,
   DEFAULT_BRIDGE_MAX_REPLY,
   type BridgeMaxReplyBytes,
 } from "../config/bridgeMaxReplyBytes.js";
+import type { BridgeRequestActivity } from "../providers/BridgeRequestActivity.js";
 import {
   HopperRequestQueue,
-  type HopperRequestActivity,
   type HopperRequestFailure,
 } from "./HopperRequestQueue.js";
 import {
@@ -232,10 +232,8 @@ export class HopperClient<
       closed.ok ? { kind: "retry" } : { kind: "return", result: closed },
   });
   #closePromise: Promise<Result<null, AnalysisError>> | undefined;
-  readonly #closeRetries: {
-    session: AnalysisCleanupRelease | undefined;
-    launcher: AnalysisCleanupRelease | undefined;
-  } = { session: undefined, launcher: undefined };
+  readonly #sessionCleanup = new HopperCleanupRetry();
+  readonly #launcherCleanup = new HopperCleanupRetry();
   readonly #onSocketData = (chunk: Buffer): void => {
     this.#responses.push(chunk);
   };
@@ -352,7 +350,7 @@ export class HopperClient<
     return this.#lineage.snapshot();
   }
 
-  requestActivity(): HopperRequestActivity | null {
+  requestActivity(): BridgeRequestActivity | null {
     return this.#requests.activity();
   }
 
@@ -900,22 +898,9 @@ export class HopperClient<
             ),
           ),
         );
-      const retries = this.#closeRetries;
-      if (closed.ok) {
-        retries.session?.confirm();
-        retries.session = undefined;
-      } else
-        (retries.session ??= new AnalysisCleanupRelease()).bindUnowned(
-          closed.error,
-        );
-      if (launcherClosed === undefined || launcherClosed.ok) {
-        retries.launcher?.confirm();
-        retries.launcher = undefined;
-        return closed;
-      }
-      (retries.launcher ??= new AnalysisCleanupRelease()).bindUnowned(
-        launcherClosed.error,
-      );
+      this.#sessionCleanup.observe(closed);
+      this.#launcherCleanup.observe(launcherClosed);
+      if (launcherClosed === undefined || launcherClosed.ok) return closed;
       return closed.ok
         ? launcherClosed
         : err(
@@ -1331,39 +1316,16 @@ export class HopperClient<
   }
 
   #abortReplyStream(failure: JsonLineBridgeFailure): void {
-    switch (failure.kind) {
-      case "reply_oversize":
-        this.#failAll(
-          bridgeReplyOversizeError(
-            "Hopper",
-            this.#replyLimit,
-            failure.observedBytes,
-          ),
-        );
-        this.#socket?.destroy();
-        return;
-      case "utf8":
-        this.#abortProtocol(
-          "Hopper bridge response is not valid UTF-8",
-          failure.cause,
-        );
-        return;
-      case "envelope":
-        this.#abortProtocol(failure.cause.message, failure.cause);
-        return;
-      case "unknown_id":
-        this.#abortProtocol("Hopper returned an unknown response id");
-        return;
-      case "connection_rejected":
-        this.#abortProtocol(
-          `Hopper rejected the connection: ${failure.cause.message}`,
-          failure.cause,
-        );
-    }
-  }
-
-  #abortProtocol(message: string, cause?: Error): void {
-    this.#failAll(new HopperProtocolError(message, { cause }));
+    const reply = bridgeReplyFailure(
+      "Hopper",
+      failure,
+      this.#replyLimit.source,
+    );
+    this.#failAll(
+      reply.kind === "reply_oversize"
+        ? reply.cause
+        : new HopperProtocolError(reply.message, { cause: reply.cause }),
+    );
     this.#socket?.destroy();
   }
 
