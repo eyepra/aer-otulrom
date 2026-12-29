@@ -1,5 +1,6 @@
 import { matchesGlob } from "node:path";
 import { verifiedCommentRemovals } from "./comment-removals.mjs";
+import { CI_WORKFLOW, verifiedWorkflowSteps } from "./workflow-steps.mjs";
 import { isLivingProsePath } from "../lib/docs-facts.mjs";
 import {
   mayGateTestToDarwin,
@@ -25,6 +26,7 @@ import {
   CI_TEST_DOCS,
   LANE_PATHS,
   PLATFORM_GATE_INPUTS,
+  SQLITE_TEST_INPUTS,
   TEST_OWNERS,
   TEST_REFERENCES,
 } from "./scopes.mjs";
@@ -456,7 +458,7 @@ export function planChanges(request, repository) {
       selected.workflows = true;
       if (GUARDED_WORKFLOWS.has(file) || file.startsWith(".github/codeql/"))
         selected.code = true;
-      if (file !== ".github/workflows/ci.yml") return;
+      if (file !== CI_WORKFLOW) return;
     }
     if (file.startsWith("website/public/examples/notes-electron/"))
       selected.code = true;
@@ -488,6 +490,7 @@ export function planChanges(request, repository) {
   };
   let files = [];
   let commentsOnly = false;
+  let workflowStepsOnly = false;
   if (tier === "reused") {
     reasons.push(
       "Recent exact-SHA qualification reused; no fresh provider observation",
@@ -546,6 +549,16 @@ export function planChanges(request, repository) {
                 isTestFileExcludedFromBuild(path)),
           );
         for (const file of files) classifyFile(file, base, head, routingOnly);
+        if (
+          fastPullRequest &&
+          request.workflowMerge &&
+          files.includes(CI_WORKFLOW)
+        )
+          workflowStepsOnly = verifiedWorkflowSteps(repository, request, {
+            base,
+            files,
+            packageChecks: selected.package,
+          });
       }
     }
     if (event === "schedule") selected.code = true;
@@ -557,6 +570,7 @@ export function planChanges(request, repository) {
     tier,
     code: selected.code,
     packageChecks: selected.package,
+    workflowStepsOnly,
     snapshot,
   });
   if (testSelection.mode !== "selected")
@@ -621,6 +635,8 @@ export function planChanges(request, repository) {
     fastPullRequest && appleCandidates.length <= SELECTION_CAP
       ? appleCandidates
       : [];
+  const selectApplePackagedTests =
+    selected.apple && selectedTestInputsOnly && !selectedTestsOnly;
   const gatedSelection =
     appleTestFiles.length > 0 && testSelection.mode === "selected";
   const ghidraTestGate =
@@ -651,6 +667,9 @@ export function planChanges(request, repository) {
       : [];
   return {
     ...selected,
+    sqlite: selectedTestsOnly
+      ? files.some((path) => matchesAny(path, SQLITE_TEST_INPUTS))
+      : selected.sqlite,
     tier,
     matrix,
     files,
@@ -665,12 +684,12 @@ export function planChanges(request, repository) {
         files.every(isTestFileExcludedFromBuild)
       ),
     appleTestFiles,
+    selectApplePackagedTests,
     appleSuites:
       (selected.apple && selectedTestsOnly) ||
       (gatedSelection && nixChecks.length > 0)
         ? ["selected"]
-        : ghidraTestGate ||
-            (selectedTestInputsOnly && appleTestFiles.length > 0)
+        : ghidraTestGate || selectApplePackagedTests
           ? ["tests"]
           : ["tests", "formats"],
     windowsTestFiles,
